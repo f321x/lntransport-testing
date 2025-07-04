@@ -28,6 +28,7 @@ class QueueFramer(FramerBase):
 
     def __init__(self):
         self.queue = Queue()
+        self.exception = None
 
     def frame(self, message):
         raise NotImplementedError
@@ -99,7 +100,7 @@ def act1_initiator_message(hs: HandshakeState, epriv: bytes, epub: bytes) -> Tup
     return msg, temp_k1
 
 
-class LNTransport(RSTransport):
+class BOLT8Protocol(RSTransport):
     _privkey: bytes
     _remote_pubkey: bytes
 
@@ -108,15 +109,14 @@ class LNTransport(RSTransport):
         prologue: bytes,
         session_factory,
         privkey: bytes,
-        peer_addr: Optional[LNPeerAddr] = None,
+        peer_pubkey: Optional[bytes] = None,
         whitelist=None
     ):
         framer = QueueFramer()
-        kind = SessionKind.SERVER if peer_addr is None else SessionKind.CLIENT
-        self.peer_addr = peer_addr # todo: remove this, pass only pubkey
-        self._remote_pubkey = peer_addr.pubkey if peer_addr else None
+        kind = SessionKind.SERVER if peer_pubkey is None else SessionKind.CLIENT
+        self._remote_pubkey = peer_pubkey if peer_pubkey else None
         self.prologue = prologue
-        self.msg_size_len = MSG_SIZE_LEN[prologue]
+        self.msg_size_len = MSG_SIZE_LEN[prologue]  # type: int
         self.whitelist = whitelist
 
         RSTransport.__init__(self, session_factory, framer, kind)
@@ -130,17 +130,31 @@ class LNTransport(RSTransport):
     def is_listener(self) -> bool:
         return self.kind == SessionKind.SERVER
 
-    @log_exceptions
-    async def read_data(self, length: int) -> bytes:
-        await self._data_received.wait()
-        chunk = self._data[:length]
-        del self._data[:length]
-        if not self._data:
-            self._data_received.clear()
-        return chunk
+    async def read_messages(self):
+        while True:
+            msg = await self.receive_message()
+            yield msg
 
     async def write(self, message: bytes) -> None:
         self.send_bytes(message)
+
+    def connection_made(self, transport):
+        RSTransport.connection_made(self, transport)
+        self._decrypt_messages_task = self.loop.create_task(self._decrypt_messages())
+
+    def connection_lost(self, exc):
+        RSTransport.connection_lost(self, exc)
+        if self._process_messages_task is not None:
+            self._process_messages_task.cancel() # fixme: this should be done in parent class
+            self._process_messages_task = None
+        if self._decrypt_messages_task is not None:
+            self._decrypt_messages_task.cancel()
+            self._decrypt_messages_task = None
+
+    def data_received(self, chunk: bytes) -> None:
+        self._data += chunk
+        self._data_received.set()
+        self.session.data_received(chunk)
 
     def send_bytes(self, msg: bytes) -> None:
         l = len(msg).to_bytes(self.msg_size_len, 'big')
@@ -151,7 +165,16 @@ class LNTransport(RSTransport):
         self._asyncio_transport.write(lc+c)
 
     @log_exceptions
-    async def decrypt_messages(self):
+    async def _read_data(self, length: int) -> bytes:
+        await self._data_received.wait()
+        chunk = self._data[:length]
+        del self._data[:length]
+        if not self._data:
+            self._data_received.clear()
+        return chunk
+
+    @log_exceptions
+    async def _decrypt_messages(self):
         if self.is_listener():
             await self.listener_handshake()
         else:
@@ -174,11 +197,6 @@ class LNTransport(RSTransport):
                         break
                 await self._data_received.wait()
                 self._data_received.clear()
-
-    async def read_messages(self):
-        while True:
-            msg = await self.receive_message()
-            yield msg
 
     def rn(self):
         o = self._rn, self.rk
@@ -206,7 +224,7 @@ class LNTransport(RSTransport):
         hs = HandshakeState(self.prologue, privkey_to_pubkey(self._privkey))
         act1 = b''
         while len(act1) < 50:
-            buf = await self.read_data(50 - len(act1))
+            buf = await self._read_data(50 - len(act1))
             if not buf:
                 raise HandshakeFailed('responder disconnected')
             act1 += buf
@@ -233,7 +251,7 @@ class LNTransport(RSTransport):
         # act 3
         act3 = b''
         while len(act3) < 66:
-            buf = await self.read_data(66 - len(act3))
+            buf = await self._read_data(66 - len(act3))
             if not buf:
                 raise HandshakeFailed('responder disconnected')
             act3 += buf
@@ -255,24 +273,6 @@ class LNTransport(RSTransport):
         self.handshake_done.set()
         return rs
 
-    def connection_made(self, transport):
-        RSTransport.connection_made(self, transport)
-        self._decrypt_messages_task = self.loop.create_task(self.decrypt_messages())
-
-    def connection_lost(self, exc):
-        RSTransport.connection_lost(self, exc)
-        if self._process_messages_task is not None:
-            self._process_messages_task.cancel() # fixme: this should be done in parent class
-            self._process_messages_task = None
-        if self._decrypt_messages_task is not None:
-            self._decrypt_messages_task.cancel()
-            self._decrypt_messages_task = None
-
-    def data_received(self, chunk: bytes) -> None:
-        self._data += chunk
-        self._data_received.set()
-        self.session.data_received(chunk)
-
     async def handshake(self) -> None:
         assert self._remote_pubkey is not None
         hs = HandshakeState(self.prologue, self._remote_pubkey)
@@ -281,7 +281,7 @@ class LNTransport(RSTransport):
         msg, _temp_k1 = act1_initiator_message(hs, epriv, epub)
         # act 1
         self._asyncio_transport.write(msg)
-        rspns = await self.read_data(2**10)
+        rspns = await self._read_data(2**10)
         if len(rspns) != 50:
             raise HandshakeFailed(
                 f"Lightning handshake act 1 response has bad length, "
@@ -317,13 +317,15 @@ class LNTransport(RSTransport):
         id_bytes = id_int.to_bytes((id_int.bit_length() + 7) // 8, byteorder='big')
         return sha256(id_bytes).hex()
 
+    @property
     def name(self) -> str:
-        pubkey = self.remote_pubkey()
+        pubkey = self.remote_pubkey
         if not pubkey:
             return ''
         pubkey_hex = pubkey.hex() if pubkey else pubkey
         return f"{pubkey_hex[:10]}-{self._id_hash[:8]}"
 
+    @property
     def remote_pubkey(self) -> Optional[bytes]:
         return self._remote_pubkey
 
@@ -346,15 +348,15 @@ class LNClient:
         self.loop = loop or asyncio.get_running_loop()
         self.session_factory = session_factory
         self.protocol_factory = partial(
-            LNTransport,
+            BOLT8Protocol,
             prologue,
             self.session_factory,
             self.privkey,
-            peer_addr=self.peer_addr
+            peer_pubkey=self.peer_addr.pubkey,
         )
 
     @log_exceptions
-    async def create_connection(self):
+    async def create_connection(self) -> Tuple[asyncio.Transport, BOLT8Protocol]:
         connector = self.proxy or self.loop
         return await connector.create_connection(
             self.protocol_factory,
@@ -366,7 +368,7 @@ class LNClient:
         _transport, protocol = await self.create_connection()
         self.session = protocol.session
         assert isinstance(self.session, SessionBase)
-        await protocol.handshake_done.wait()
+        await asyncio.wait_for(protocol.handshake_done.wait(), timeout=10)
         return self.session
 
     async def __aexit__(self, exc_type, exc_value, traceback):
@@ -382,10 +384,10 @@ async def create_bolt8_server(
     port=None,
     *,
     loop=None,
-):
+) -> asyncio.Server:
     loop = loop or asyncio.get_event_loop()
     protocol_factory = partial(
-        LNTransport,
+        BOLT8Protocol,
         prologue,
         session_factory,
         privkey,
