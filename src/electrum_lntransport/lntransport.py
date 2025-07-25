@@ -7,14 +7,16 @@
 
 import hashlib
 import asyncio
-from asyncio import Queue
-
+import time
+from asyncio import Queue, sleep
 from functools import cached_property, partial
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Callable, Awaitable, AsyncGenerator
+from typing import Union
+from logging import getLogger
 
 from aiorpcx.session import SessionKind, SessionBase
 from aiorpcx.framing import FramerBase
-from aiorpcx.rawsocket import RSTransport
+from aiorpcx.rawsocket import RSTransport, ConnectionLostError
 
 import electrum_ecc as ecc
 
@@ -23,29 +25,30 @@ from .crypto import (sha256, hmac_oneshot, get_ecdh, privkey_to_pubkey, create_e
 from .util import log_exceptions, LNPeerAddr, ESocksProxy
 from .constants import MSG_SIZE_LEN, NOISE_PROTOCOL_NAME, BOLT8_HANDSHAKE_VERSION
 
+_logger = getLogger(__name__)
 
 class QueueFramer(FramerBase):
 
     def __init__(self):
-        self.queue = Queue()
-        self.exception = None
+        self.queue = Queue()  # type: asyncio.Queue[Union[bytes, Exception]]
 
-    def frame(self, message):
-        raise NotImplementedError
+    def frame(self, message: bytes) -> bytes:
+        return message
 
-    def received_message(self, msg):
-        self.queue.put_nowait(msg)
+    def received_bytes(self, data: bytes) -> None:
+        # data = decrypted, serialized lightning message
+        self.queue.put_nowait(data)
 
-    async def receive_message(self):
+    async def receive_message(self) -> bytes:
         msg = await self.queue.get()
+        if isinstance(msg, Exception):
+            raise msg
         return msg
 
-    def fail(self, exception):
-        self.exception = exception
-
-
-class LNSession(SessionBase):
-    pass
+    def fail(self, exception) -> None:
+        # fail puts the ConnectionLostError on the queue
+        # if asyncio calls connection_lost in RSTransport
+        self.queue.put_nowait(exception)
 
 
 class LightningPeerConnectionClosed(Exception): pass
@@ -127,20 +130,17 @@ class BOLT8Protocol(RSTransport):
         self.handshake_done = asyncio.Event()
         self._decrypt_messages_task = None  # type: Optional[asyncio.Task]
 
+    @property
     def is_listener(self) -> bool:
         return self.kind == SessionKind.SERVER
 
-    async def read_messages(self):
-        while True:
-            msg = await self.receive_message()
-            yield msg
-
     async def write(self, message: bytes) -> None:
-        self.send_bytes(message)
+        encrypted_msg = self._encrypt_message(message)
+        await super().write(encrypted_msg)
 
     def connection_made(self, transport):
-        RSTransport.connection_made(self, transport)
         self._decrypt_messages_task = self.loop.create_task(self._decrypt_messages())
+        RSTransport.connection_made(self, transport)
 
     def connection_lost(self, exc):
         RSTransport.connection_lost(self, exc)
@@ -152,20 +152,21 @@ class BOLT8Protocol(RSTransport):
             self._decrypt_messages_task = None
 
     def data_received(self, chunk: bytes) -> None:
+        """Called by asyncio when a message comes in."""
         self._data += chunk
         self._data_received.set()
-        self.session.data_received(chunk)
+        # _decrypt_messages will decrypt chunk and put it on QueueFramer
 
-    def send_bytes(self, msg: bytes) -> None:
+    def _encrypt_message(self, msg: bytes) -> bytes:
         l = len(msg).to_bytes(self.msg_size_len, 'big')
         lc = aead_encrypt(self.sk, self.sn(), b'', l)
         c = aead_encrypt(self.sk, self.sn(), b'', msg)
         assert len(lc) == 16 + self.msg_size_len
         assert len(c) == len(msg) + 16
-        self._asyncio_transport.write(lc+c)
+        return lc+c
 
     @log_exceptions
-    async def _read_data(self, length: int) -> bytes:
+    async def _read_handshake_data(self, length: int) -> bytes:
         await self._data_received.wait()
         chunk = self._data[:length]
         del self._data[:length]
@@ -175,7 +176,7 @@ class BOLT8Protocol(RSTransport):
 
     @log_exceptions
     async def _decrypt_messages(self):
-        if self.is_listener():
+        if self.is_listener:
             await self.listener_handshake()
         else:
             await self.handshake()
@@ -193,38 +194,16 @@ class BOLT8Protocol(RSTransport):
                         c = bytes(self._data[header_length:offset])
                         del self._data[:offset]  # much faster than: buffer=buffer[offset:]
                         msg = aead_decrypt(rk_m, rn_m, b'', c)
-                        self._framer.received_message(msg)
+                        self._framer.received_bytes(msg)
                         break
                 await self._data_received.wait()
                 self._data_received.clear()
-
-    def rn(self):
-        o = self._rn, self.rk
-        self._rn += 1
-        if self._rn == 1000:
-            self.r_ck, self.rk = get_bolt8_hkdf(self.r_ck, self.rk)
-            self._rn = 0
-        return o
-
-    def sn(self):
-        o = self._sn
-        self._sn += 1
-        if self._sn == 1000:
-            self.s_ck, self.sk = get_bolt8_hkdf(self.s_ck, self.sk)
-            self._sn = 0
-        return o
-
-    def init_counters(self, ck):
-        self._sn = 0
-        self._rn = 0
-        self.r_ck = ck
-        self.s_ck = ck
 
     async def listener_handshake(self, *, epriv: bytes = None):
         hs = HandshakeState(self.prologue, privkey_to_pubkey(self._privkey))
         act1 = b''
         while len(act1) < 50:
-            buf = await self._read_data(50 - len(act1))
+            buf = await self._read_handshake_data(50 - len(act1))
             if not buf:
                 raise HandshakeFailed('responder disconnected')
             act1 += buf
@@ -247,11 +226,11 @@ class BOLT8Protocol(RSTransport):
         hs.ck = ck
         hs.responder_pub = re
         msg, temp_k2 = act1_initiator_message(hs, epriv, epub)
-        self._asyncio_transport.write(msg)
+        await super().write(msg)
         # act 3
         act3 = b''
         while len(act3) < 66:
-            buf = await self._read_data(66 - len(act3))
+            buf = await self._read_handshake_data(66 - len(act3))
             if not buf:
                 raise HandshakeFailed('responder disconnected')
             act3 += buf
@@ -280,8 +259,8 @@ class BOLT8Protocol(RSTransport):
         epriv, epub = create_ephemeral_key()
         msg, _temp_k1 = act1_initiator_message(hs, epriv, epub)
         # act 1
-        self._asyncio_transport.write(msg)
-        rspns = await self._read_data(2**10)
+        await super().write(msg)
+        rspns = await self._read_handshake_data(2**10)
         if len(rspns) != 50:
             raise HandshakeFailed(
                 f"Lightning handshake act 1 response has bad length, "
@@ -306,29 +285,99 @@ class BOLT8Protocol(RSTransport):
         hs.ck = ck
         t = aead_encrypt(temp_k3, 0, hs.h, b'')
         msg = hs.handshake_version + c + t
-        self._asyncio_transport.write(msg)
+        await super().write(msg)
         self.sk, self.rk = get_bolt8_hkdf(hs.ck, b'')
         self.init_counters(ck)
         self.handshake_done.set()
 
-    @cached_property
-    def _id_hash(self) -> str:
-        id_int = id(self)
-        id_bytes = id_int.to_bytes((id_int.bit_length() + 7) // 8, byteorder='big')
-        return sha256(id_bytes).hex()
+    def rn(self):
+        o = self._rn, self.rk
+        self._rn += 1
+        if self._rn == 1000:
+            self.r_ck, self.rk = get_bolt8_hkdf(self.r_ck, self.rk)
+            self._rn = 0
+        return o
 
-    @property
-    def name(self) -> str:
-        pubkey = self.remote_pubkey
-        if not pubkey:
-            return ''
-        pubkey_hex = pubkey.hex() if pubkey else pubkey
-        return f"{pubkey_hex[:10]}-{self._id_hash[:8]}"
+    def sn(self):
+        o = self._sn
+        self._sn += 1
+        if self._sn == 1000:
+            self.s_ck, self.sk = get_bolt8_hkdf(self.s_ck, self.sk)
+            self._sn = 0
+        return o
+
+    def init_counters(self, ck):
+        self._sn = 0
+        self._rn = 0
+        self.r_ck = ck
+        self.s_ck = ck
 
     @property
     def remote_pubkey(self) -> Optional[bytes]:
         return self._remote_pubkey
 
+
+class LNSession(SessionBase):
+    def __init__(
+        self,
+        protocol: BOLT8Protocol,
+    ):
+        # TODO: adapt cost constants to lightning protocol use case
+        super().__init__(protocol)
+        assert isinstance(self.transport, BOLT8Protocol)
+        self._incoming_msg_queue = asyncio.Queue()  # type: asyncio.Queue[Union[bytes, Exception]]
+        self._outgoing_msg_queue = asyncio.Queue()  # type: asyncio.Queue[bytes]
+        self._sending_task = self.loop.create_task(self._write_outgoing_messages())
+
+    def send_serialized_message(self, serialized_msg: bytes) -> None:
+        if self._sending_task is not None and not self.is_closing():
+            self._outgoing_msg_queue.put_nowait(serialized_msg)
+        else:
+            raise ConnectionLostError("cannot send message, connection closed")
+
+    async def get_received_message(self) -> AsyncGenerator[bytes, None]:
+        while True:
+            msg = await self._incoming_msg_queue.get()
+            if isinstance(msg, Exception):
+                raise msg
+            yield msg
+
+    async def _process_messages_loop(self, recv_message: Callable[[], Awaitable[bytes]]):
+        """Spawned in SessionBase once connection is established"""
+        while True:
+            try:
+                message = await recv_message()
+            except Exception as e:
+                await self._incoming_msg_queue.put(e)
+                return
+            self.last_recv = time.time()
+            self.recv_count += 1
+            if self._cost_fraction:
+                await sleep(self._cost_fraction * self.cost_sleep)
+            # TODO: close the connection if cost gets too high to prevent peer from spamming us OOM
+            await self._incoming_msg_queue.put(message)
+
+    async def _write_outgoing_messages(self):
+        while True:
+            msg = await self._outgoing_msg_queue.get()
+            await self._send_message(msg)
+
+    def connection_lost(self):
+        if self._sending_task is not None:
+            self._sending_task.cancel()
+            self._sending_task = None
+
+    @property
+    def remote_pubkey(self) -> Optional[bytes]:
+        return self.transport.remote_pubkey
+
+    @property
+    def bolt8_handshake_done(self) -> bool:
+        return self.transport.handshake_done.is_set()
+
+    @property
+    def is_listener(self):
+        return self.transport.is_listener
 
 class LNClient:
 
@@ -336,8 +385,8 @@ class LNClient:
         self,
         prologue: bytes,
         privkey: bytes,
-        session_factory,
         peer_addr: LNPeerAddr,
+        session_factory: Callable[[any], LNSession],
         proxy: Optional[ESocksProxy] = None,
         loop: Optional[asyncio.EventLoop] = None,
     ):
@@ -355,24 +404,28 @@ class LNClient:
             peer_pubkey=self.peer_addr.pubkey,
         )
 
-    @log_exceptions
     async def create_connection(self) -> Tuple[asyncio.Transport, BOLT8Protocol]:
-        connector = self.proxy or self.loop
+        connector = asyncio.get_running_loop()  # self.proxy or self.loop
+        _logger.warning(f"opening lntransport to {self.peer_addr.host=}, {self.peer_addr.port=}")
         return await connector.create_connection(
-            self.protocol_factory,
-            self.peer_addr.host,
-            self.peer_addr.port
+            protocol_factory=self.protocol_factory,
+            host=self.peer_addr.host,
+            port=self.peer_addr.port,
         )
 
-    async def __aenter__(self):
-        _transport, protocol = await self.create_connection()
+    async def __aenter__(self) -> LNSession:
+        try:
+            _transport, protocol = await self.create_connection()
+            await asyncio.wait_for(protocol.handshake_done.wait(), timeout=20)
+        except Exception as e:
+            raise ConnectionLostError(repr(e))
         self.session = protocol.session
-        assert isinstance(self.session, SessionBase)
-        await asyncio.wait_for(protocol.handshake_done.wait(), timeout=10)
+        assert isinstance(self.session, LNSession)
         return self.session
 
     async def __aexit__(self, exc_type, exc_value, traceback):
-        await self.session.close()
+        if not self.session.is_closing():
+            await self.session.close()
 
 
 async def create_bolt8_server(

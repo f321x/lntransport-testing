@@ -9,7 +9,7 @@ from aiorpcx.util import NetAddress
 from aiorpcx import SOCKSProxy
 
 
-_logger = getLogger('electrum_lntransport')
+_logger = getLogger(__name__)
 
 
 class ConnStringFormatError(Exception): pass
