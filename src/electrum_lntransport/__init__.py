@@ -5,6 +5,7 @@ __version__ = '0.0.1'
 
 from .lntransport import (
     LNClient,
+    LNServer,
     BOLT8Protocol,
     LNSession,
     HandshakeFailed,
@@ -22,6 +23,7 @@ __all__ = [
     'LNPeerAddr',
     'split_host_port',
     'LNClient',
+    'LNServer',
     'BOLT8Protocol',
     'LNSession',
     'create_bolt8_server',

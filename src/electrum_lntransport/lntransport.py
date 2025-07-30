@@ -7,6 +7,7 @@
 
 import hashlib
 import asyncio
+from string import whitespace
 import time
 from asyncio import Queue, sleep
 from functools import cached_property, partial
@@ -20,12 +21,13 @@ from aiorpcx.rawsocket import RSTransport, ConnectionLostError
 
 import electrum_ecc as ecc
 
-from .crypto import (sha256, hmac_oneshot, get_ecdh, privkey_to_pubkey, create_ephemeral_key,
-                     aead_encrypt, aead_decrypt)
+from .crypto import (sha256, hmac_oneshot, get_ecdh, privkey_to_pubkey,
+                     create_ephemeral_key, aead_encrypt, aead_decrypt)
 from .util import log_exceptions, LNPeerAddr, ESocksProxy
 from .constants import MSG_SIZE_LEN, NOISE_PROTOCOL_NAME, BOLT8_HANDSHAKE_VERSION
 
 _logger = getLogger(__name__)
+
 
 class QueueFramer(FramerBase):
 
@@ -79,10 +81,10 @@ def get_bolt8_hkdf(salt: bytes, ikm: bytes) -> Tuple[bytes, bytes]:
     with info field set to a zero length string as per BOLT8
     Return as two 32 byte fields.
     """
-    #Extract
+    # Extract
     prk: bytes = hmac_oneshot(salt, msg=ikm, digest=hashlib.sha256)
     assert len(prk) == 32
-    #Expand
+    # Expand
     info = b""
     T0 = b""
     T1 = hmac_oneshot(prk, T0 + info + b"\x01", digest=hashlib.sha256)
@@ -96,7 +98,7 @@ def act1_initiator_message(hs: HandshakeState, epriv: bytes, epub: bytes) -> Tup
     ck2, temp_k1 = get_bolt8_hkdf(hs.ck, ss)
     hs.ck = ck2
     c = aead_encrypt(temp_k1, 0, hs.update(epub), b"")
-    #for next step if we do it
+    # for next step if we do it
     hs.update(c)
     msg = hs.handshake_version + epub + c
     assert len(msg) == 50
@@ -139,8 +141,8 @@ class BOLT8Protocol(RSTransport):
         await super().write(encrypted_msg)
 
     def connection_made(self, transport):
-        self._decrypt_messages_task = self.loop.create_task(self._decrypt_messages())
         RSTransport.connection_made(self, transport)
+        self._decrypt_messages_task = self.loop.create_task(self._decrypt_messages())
 
     def connection_lost(self, exc):
         RSTransport.connection_lost(self, exc)
@@ -321,13 +323,18 @@ class LNSession(SessionBase):
     def __init__(
         self,
         protocol: BOLT8Protocol,
+        *,
+        peer_addr: Optional[LNPeerAddr] = None,
     ):
         # TODO: adapt cost constants to lightning protocol use case
         super().__init__(protocol)
         assert isinstance(self.transport, BOLT8Protocol)
+        self.peer_addr = peer_addr
         self._incoming_msg_queue = asyncio.Queue()  # type: asyncio.Queue[Union[bytes, Exception]]
         self._outgoing_msg_queue = asyncio.Queue()  # type: asyncio.Queue[bytes]
-        self._sending_task = self.loop.create_task(self._write_outgoing_messages())
+        self._sending_task = self.loop.create_task(
+            self._write_outgoing_messages()
+        )
 
     def send_serialized_message(self, serialized_msg: bytes) -> None:
         if self._sending_task is not None and not self.is_closing():
@@ -379,6 +386,7 @@ class LNSession(SessionBase):
     def is_listener(self):
         return self.transport.is_listener
 
+
 class LNClient:
 
     def __init__(
@@ -394,7 +402,7 @@ class LNClient:
         self.privkey = privkey
         self.peer_addr = peer_addr
         self.proxy = proxy
-        self.loop = loop or asyncio.get_running_loop()
+        self.loop = loop or asyncio.get_event_loop()
         self.session_factory = session_factory
         self.protocol_factory = partial(
             BOLT8Protocol,
@@ -403,10 +411,10 @@ class LNClient:
             self.privkey,
             peer_pubkey=self.peer_addr.pubkey,
         )
+        self.session = None  # type: Optional[LNSession]
 
     async def create_connection(self) -> Tuple[asyncio.Transport, BOLT8Protocol]:
-        connector = asyncio.get_running_loop()  # self.proxy or self.loop
-        _logger.warning(f"opening lntransport to {self.peer_addr.host=}, {self.peer_addr.port=}")
+        connector = self.proxy or self.loop
         return await connector.create_connection(
             protocol_factory=self.protocol_factory,
             host=self.peer_addr.host,
@@ -428,13 +436,63 @@ class LNClient:
             await self.session.close()
 
 
+class LNServer:
+
+    def __init__(
+        self,
+        prologue: bytes,
+        privkey: bytes,
+        session_factory: Callable[[any], LNSession],
+        whitelist: Optional[set[bytes]] = None,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        *,
+        loop=None,
+    ):
+        assert type(privkey) is bytes and len(privkey) == 32
+        self.privkey = privkey
+        self.host = host
+        self.port = port
+        self.whitelist = whitelist
+        self.loop = loop or asyncio.get_event_loop()
+        self.protocol_factory = partial(
+            BOLT8Protocol,
+            prologue,
+            session_factory,
+            privkey,
+            whitelist=whitelist
+        )
+        self.server = None  # type: Optional[asyncio.Server]
+
+    async def __aenter__(self) -> asyncio.Server:
+        server = await self.loop.create_server(
+            protocol_factory=self.protocol_factory,
+            host=self.host,
+            port=self.port,
+        )
+        self.server = server
+        return server
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        if self.server is not None:
+            # Server.close() only stops accepting new incoming connections
+            if self.server.is_serving():
+                self.server.close()
+            self.server.close_clients()
+            try:
+                await asyncio.wait_for(self.server.wait_closed(), timeout=10)
+            except TimeoutError:
+                self.server.abort_clients()
+            self.server = None
+
+
 async def create_bolt8_server(
     prologue: bytes,
     privkey: bytes,
-    whitelist,
-    session_factory,
-    host=None,
-    port=None,
+    session_factory: Callable[[any], LNSession],
+    whitelist: Optional[set[bytes]] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
     *,
     loop=None,
 ) -> asyncio.Server:
