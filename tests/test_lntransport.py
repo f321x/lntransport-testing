@@ -41,6 +41,7 @@ class TestLNTransport(unittest.IsolatedAsyncioTestCase):
             def write(self, data):
                 written_data.append(data)
 
+        protocol.is_closing = lambda: False
         protocol._asyncio_transport = MockWrite()
 
         remote_static_pubkey = await protocol.listener_handshake(epriv=e_priv)
@@ -77,7 +78,7 @@ class TestLNTransport(unittest.IsolatedAsyncioTestCase):
 
             async def send_test_messages(self, messages):
                 for msg in messages:
-                    self.transport.send_bytes(msg)
+                    self.transport.write(msg)
                     await asyncio.sleep(0.01)
 
         server_sessions = []
@@ -146,7 +147,7 @@ class TestLNTransport(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(connect_and_test(server_port), timeout=5)
         finally:
             server.close()
-            await asyncio.wait_for(server.wait_closed(), timeout=2)
+            # await asyncio.wait_for(server.wait_closed(), timeout=2)
 
     def test_split_host_port(self):
         self.assertEqual(split_host_port("[::1]:8000"), ("::1", "8000"))

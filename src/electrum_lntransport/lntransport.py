@@ -7,6 +7,7 @@
 
 import hashlib
 import asyncio
+import ssl
 from string import whitespace
 import time
 from asyncio import Queue, sleep
@@ -112,7 +113,7 @@ class BOLT8Protocol(RSTransport):
     def __init__(
         self,
         prologue: bytes,
-        session_factory,
+        session_factory: Callable[[any], SessionBase],
         privkey: bytes,
         peer_pubkey: Optional[bytes] = None,
         whitelist=None
@@ -328,7 +329,7 @@ class LNSession(SessionBase):
     ):
         # TODO: adapt cost constants to lightning protocol use case
         super().__init__(protocol)
-        assert isinstance(self.transport, BOLT8Protocol)
+        assert isinstance(self.transport, BOLT8Protocol), f"{type(self.transport)=}, {BOLT8Protocol=}"
         self.peer_addr = peer_addr
         self._incoming_msg_queue = asyncio.Queue()  # type: asyncio.Queue[Union[bytes, Exception]]
         self._outgoing_msg_queue = asyncio.Queue()  # type: asyncio.Queue[bytes]
@@ -394,7 +395,7 @@ class LNClient:
         prologue: bytes,
         privkey: bytes,
         peer_addr: LNPeerAddr,
-        session_factory: Callable[[any], LNSession],
+        session_factory: Callable[[any], SessionBase],
         proxy: Optional[ESocksProxy] = None,
         loop: Optional[asyncio.EventLoop] = None,
     ):
@@ -421,14 +422,14 @@ class LNClient:
             port=self.peer_addr.port,
         )
 
-    async def __aenter__(self) -> LNSession:
+    async def __aenter__(self) -> SessionBase:
         try:
             _transport, protocol = await self.create_connection()
             await asyncio.wait_for(protocol.handshake_done.wait(), timeout=20)
         except Exception as e:
             raise ConnectionLostError(repr(e))
         self.session = protocol.session
-        assert isinstance(self.session, LNSession)
+        assert isinstance(self.session, SessionBase), type(self.session)
         return self.session
 
     async def __aexit__(self, exc_type, exc_value, traceback):
@@ -489,13 +490,15 @@ class LNServer:
 async def create_bolt8_server(
     prologue: bytes,
     privkey: bytes,
-    session_factory: Callable[[any], LNSession],
+    session_factory: Callable[[any], SessionBase],
     whitelist: Optional[set[bytes]] = None,
     host: Optional[str] = None,
     port: Optional[int] = None,
     *,
     loop=None,
+    ssl=None,
 ) -> asyncio.Server:
+    assert ssl is None, "Not using ssl with bolt8"
     loop = loop or asyncio.get_event_loop()
     protocol_factory = partial(
         BOLT8Protocol,
@@ -504,4 +507,4 @@ async def create_bolt8_server(
         privkey,
         whitelist=whitelist
     )
-    return await loop.create_server(protocol_factory, host, port)
+    return await loop.create_server(protocol_factory, host=host, port=port)
